@@ -510,12 +510,14 @@ dialog::backdrop{background:rgba(0,0,0,.5);}
       <div class="form-group"><label>কোন মাল বাছাই করলেন?</label><select class="form-control" id="splitSource"></select></div>
       <div class="form-group"><label>তারিখ</label><input type="date" class="form-control" id="splitDate" required></div>
       <p id="splitQtyLabel" style="font-weight:600;margin-bottom:8px;"></p>
-      <p style="font-size:12px;color:var(--text-light);margin-bottom:8px;">শুধু যা বের হলো সেটা লিখুন (১০০ গ্রাম = 0.1)। বাকিটা আগের ফোল্ডারেই থাকবে। দাম না দিলেও চলবে।</p>
+      <p style="font-size:12px;color:var(--text-light);margin-bottom:8px;">শুধু যা বের হলো সেটা লিখুন (১০০ গ্রাম = 0.1)। বাকিটা আগের ফোল্ডারেই থাকবে। বিক্রি দর দিলে কার কেনা দাম কত ও লাভ কত তা নিচে দেখাবে।</p>
+      <div class="form-group"><label id="splitSrcLabel">মূল মালের বিক্রি দর (প্রতি কেজি ৳)</label><input type="number" step="any" min="0" class="form-control" id="splitSrcPrice"></div>
       <datalist id="splitNames"></datalist>
       <div id="splitRows"></div>
       <button type="button" class="btn-primary" id="addSplitRowBtn" style="width:100%;margin-bottom:10px;">➕ আরেকটা মাল</button>
       <div class="form-group"><label>ময়লা / ঘাটতি (কেজি, ঐচ্ছিক)</label><input type="number" step="any" min="0" class="form-control" id="splitWaste"></div>
       <p style="font-size:14px;font-weight:600;" id="splitLeft"></p>
+      <div id="splitCalc" style="font-size:12px;"></div>
     </div>
     <div class="dialog-footer">
       <button type="button" class="btn-secondary" id="cancelSplitBtn">বাতিল</button>
@@ -742,6 +744,9 @@ function normalizeState(p){
     h.itemId = Number(h.itemId); h.qty = Number(h.qty) || 0; h.amount = Number(h.amount) || 0;
     h.txId = String(Number(h.txId) || 0);
     h.due = Number(h.due) || 0;
+    if(h.type === 'split') h.waste = Number(h.waste) || 0;
+    if(h.type === 'split'){ h.batch = Number(h.batch) || 0; h.srcPrice = typeof h.srcPrice === 'number' ? h.srcPrice : -1; }
+    if(h.type === 'split') h.srcTx = h.srcTx ? String(h.srcTx) : '';
     if(h.type === 'split') h.outputs = (Array.isArray(h.outputs) ? h.outputs : []).map(o => ({ itemId:Number(o.itemId), qty:Number(o.qty) || 0, price:Number(o.price) || 0 }));
     if(!h.monthYear) h.monthYear = isoToMonthYearBn(h.dateISO);
   });
@@ -794,9 +799,19 @@ function simulate(history){
       s.stock = round3(Math.max(0, s.stock - h.qty));
     } else if(h.type === 'split'){
       if(h.qty > s.stock + 0.0005) bad.push(h.txId);
-      const cost = h.qty * s.avg;
-      costs[h.txId] = cost;
+      const outKg = h.outputs.reduce((a,o) => a + o.qty, 0);
+      let cost = Math.min(outKg, h.qty) * s.avg;
+      if(h.srcPrice >= 0 && h.batch > 0){
+        // share the whole lot's cost by sale value, including what stays in the source
+        const outVal = h.outputs.reduce((a,o) => a + o.qty * o.price, 0);
+        const total = outVal + Math.max(0, h.batch - h.qty) * h.srcPrice;
+        if(total > 0) cost = Math.min(h.batch, s.stock) * s.avg * outVal / total;
+      }
+      const remain = s.stock * s.avg - cost;
       s.stock = round3(Math.max(0, s.stock - h.qty));
+      // if nothing is left to carry the dirt cost, record it as a loss
+      costs[h.txId] = s.stock > 0 ? 0 : Math.max(0, remain);
+      if(s.stock > 0) s.avg = remain / s.stock;
       // share the cost by estimated value (weight if no prices)
       const byValue = h.outputs.reduce((a,o) => a + o.qty * o.price, 0);
       const total = byValue || h.outputs.reduce((a,o) => a + o.qty, 0);
@@ -834,7 +849,7 @@ function computeInto(){
   const r = simulate(state.history);
   state.inventory.forEach(i => { const s = r.sim[i.id]; if(s){ i.stock = s.stock; i.avgPrice = s.avg; if(i.stock > 0) i.archived = false; } });
   state.history.forEach(h => {
-    if(h.type === 'sell' || h.type === 'adjustment') h.cost = r.costs[h.txId] ?? 0;
+    if(h.type === 'sell' || h.type === 'adjustment' || h.type === 'split') h.cost = r.costs[h.txId] ?? 0;
     if(h.type === 'adjustment' && r.adj[h.txId] !== undefined) h.qty = r.adj[h.txId];
   });
 }
@@ -1015,6 +1030,17 @@ function txRowButtons(h){
   return `<div class="tx-actions">${edit}<button type="button" onclick="openDeleteDialog('transaction','${h.txId}')"><span class="emoji-icon">🗑️</span></button></div>`;
 }
 
+// total goods of this folder that came out of other folders
+function receivedFrom(id){
+  const from = {};
+  state.history.filter(h => h.type === 'split' && h.itemId !== id).forEach(h => {
+    const q = entryQty(h, id);
+    if(q) from[h.itemId] = round3((from[h.itemId] || 0) + q);
+  });
+  const list = Object.entries(from).map(([src, q]) => `${esc(nameOf(Number(src)))} থেকে ${formatNum(q)} কেজি`);
+  return list.length ? `<p style="font-size:12px;color:var(--text-light);margin-top:8px;">অন্য ফোল্ডার থেকে এ পর্যন্ত এসেছে: ${list.join(', ')}</p>` : '';
+}
+
 function renderFolderDetails(id){
   const item = state.inventory.find(i => i.id === id);
   if(!item){ switchTab('homeTab'); return; }
@@ -1028,7 +1054,7 @@ function renderFolderDetails(id){
     </div>
     <p style="font-size:13px;color:var(--text-light);margin-bottom:6px;">বর্তমান স্টক: <strong>${formatNum(item.stock)} কেজি</strong></p>
     <p style="font-size:13px;color:var(--text-light);margin-bottom:6px;">গড় দাম: <strong>${formatTaka(item.avgPrice || 0)}</strong> / কেজি</p>
-    <p style="font-size:13px;color:var(--secondary-color);">আনুমানিক মূল্য: <strong>${formatTaka(val)}</strong></p>`;
+    <p style="font-size:13px;color:var(--secondary-color);">আনুমানিক মূল্য: <strong>${formatTaka(val)}</strong></p>${receivedFrom(id)}`;
   $('stockOutBtn').addEventListener('click', () => openStockOutDialog(id));
   $('splitBtn').addEventListener('click', () => openSplitDialog(id));
 
@@ -1046,6 +1072,13 @@ function renderFolderDetails(id){
 
   const txs = state.history.filter(h => involves(h, id)).sort((a,b) => cmpTx(b,a));
   $('folderHistoryList').innerHTML = !txs.length ? `<div class="empty-msg">কোনো লেনদেন নেই।</div>` : txs.map(h => {
+    if(h.type === 'split' && h.itemId !== id) return `
+    <div class="tx-item" style="flex-wrap:wrap;">
+      <div><strong>${esc(h.itemName)} থেকে পাওয়া: ${formatNum(entryQty(h, id))} কেজি</strong>
+      <p style="font-size:11px;color:var(--text-light);">${esc(h.date)}</p></div>
+      ${entryExtras(h, id)}
+    </div>`;
+    if(h.type === 'split' && h.srcTx && state.history.some(x => x.txId === h.srcTx)) return '';
     if(h.type === 'split') return `
     <div class="tx-item">
       <div><strong>🔀 বাছাই — ${esc(h.itemName)}</strong>
@@ -1057,7 +1090,7 @@ function renderFolderDetails(id){
     const title = h.type === 'buy' ? 'মাল কেনা' : (isAdj ? 'স্টক আউট (সমন্বয়)' : 'মাল বিক্রি');
     const cls = h.type === 'sell' ? 'amount-green' : 'amount-red';
     return `
-    <div class="tx-item">
+    <div class="tx-item" style="flex-wrap:wrap;">
       <div>
         <strong>${title}</strong>
         <p style="font-size:11px;color:var(--text-light);">${esc(h.date)} ${h.note ? '· ' + esc(h.note) : ''}</p>
@@ -1069,12 +1102,25 @@ function renderFolderDetails(id){
         </div>
         ${txRowButtons(h)}
       </div>
+      ${h.type === 'buy' ? entryExtras(h, id) : ''}
     </div>`;
   }).join('');
 }
 const involves = (h, id) => h.itemId === id || (h.type === 'split' && h.outputs.some(o => o.itemId === id));
 const nameOf = id => (state.inventory.find(i => i.id === id) || {}).name || '?';
-const splitText = h => `${formatNum(h.qty)} কেজি থেকে: ` + h.outputs.map(o => `${esc(nameOf(o.itemId))} ${formatNum(o.qty)} কেজি`).join(', ');
+const splitText = h => `${formatNum(h.qty)} কেজি থেকে: ` + [...h.outputs.map(o => `${esc(nameOf(o.itemId))} ${formatNum(o.qty)} কেজি`), ...(h.waste ? [`ময়লা ${formatNum(h.waste)} কেজি`] : [])].join(', ');
+// kg that an entry (a purchase, or goods received from sorting) brought into a folder
+const entryQty = (h, itemId) => h.type === 'buy' ? (h.itemId === itemId ? h.qty : 0) : h.type === 'split' ? h.outputs.filter(o => o.itemId === itemId).reduce((a,o) => a + o.qty, 0) : 0;
+const childSplits = (txId, itemId) => state.history.filter(x => x.type === 'split' && x.srcTx === txId && x.itemId === itemId);
+const entryLeft = (h, itemId) => round3(entryQty(h, itemId) - childSplits(h.txId, itemId).reduce((a,x) => a + x.qty, 0));
+function entryExtras(h, itemId){
+  const kids = childSplits(h.txId, itemId).map(x => `
+    <div style="display:flex;justify-content:space-between;gap:6px;font-size:12px;margin-top:4px;"><span>↳ ${[...x.outputs.map(o => `${esc(nameOf(o.itemId))} ${formatNum(o.qty)}`), ...(x.waste ? ['ময়লা ' + formatNum(x.waste)] : [])].join(', ')} কেজি</span>
+    <button type="button" onclick="openDeleteDialog('transaction','${x.txId}')" style="border:none;background:none;">🗑️</button></div>`).join('');
+  return `<div style="width:100%;margin-top:6px;">${kids}
+    ${kids ? `<p style="font-size:12px;">এই চালানে বাকি: <strong>${formatNum(entryLeft(h, itemId))} কেজি</strong></p>` : ''}
+    <button type="button" class="btn-primary" onclick="openSplitDialog(${itemId},'${h.txId}')" style="padding:5px 10px;font-size:12px;margin-top:4px;">➕ ময়লা / অন্য মাল বের হলো</button></div>`;
+}
 
 function openFolderDetails(id){
   if(!state.inventory.find(i => i.id === id)) return;
@@ -1122,7 +1168,12 @@ $('openSellModalBtn').addEventListener('click', () => openTxDialog('sell'));
 let amountTyped = false;
 function showRealRate(){
   const qty = parseFloat($('txQty').value), amt = parseFloat($('txAmount').value);
-  $('txRealRate').textContent = qty > 0 && amt > 0 ? `পুরো ${formatNum(qty)} কেজি স্টকে ধরা হবে। আসল দর পড়লো প্রতি কেজি ৳ ${formatNum(amt / qty, 2)}` : '';
+  const item = state.inventory.find(i => i.id === Number($('txItem').value));
+  if(!(qty > 0 && amt > 0 && item)){ $('txRealRate').textContent = ''; return; }
+  if(currentTxType === 'buy'){ $('txRealRate').textContent = `পুরো ${formatNum(qty)} কেজি স্টকে ধরা হবে। আসল দর পড়লো প্রতি কেজি ৳ ${formatNum(amt / qty, 2)}`; return; }
+  if(editingTxId){ $('txRealRate').textContent = ''; return; }
+  const cost = qty * item.avgPrice;
+  $('txRealRate').textContent = `কেনা পড়েছিল ${formatTaka(cost)} (কেজি ${formatTaka(item.avgPrice)})। ${amt >= cost ? 'লাভ' : 'ক্ষতি'} ${formatTaka(Math.abs(amt - cost))}`;
 }
 function suggestAmount(){
   const qty = parseFloat($('txQty').value), rate = parseFloat($('txRate').value);
@@ -1132,7 +1183,7 @@ function suggestAmount(){
 }
 function fillRate(){
   const item = state.inventory.find(i => i.id === Number($('txItem').value));
-  if(currentTxType === 'buy' && !editingTxId) $('txRate').value = item && item.basePrice > 0 ? item.basePrice : '';
+  if(!editingTxId) $('txRate').value = item && (currentTxType === 'buy' ? item.basePrice : item.sellPrice) > 0 ? (currentTxType === 'buy' ? item.basePrice : item.sellPrice) : '';
   suggestAmount();
 }
 $('txQty').addEventListener('input', suggestAmount);
@@ -1162,6 +1213,13 @@ $('txForm').addEventListener('submit', e => {
   const fields = { itemId, itemName:item.name, qty, amount, due, type:currentTxType, note,
     date:isoToBn(dateISO), dateISO, monthYear:isoToMonthYearBn(dateISO) };
 
+  if(editingTxId){
+    const used = state.history.filter(x => x.type === 'split' && x.srcTx === editingTxId);
+    const usedKg = used.reduce((a,x) => a + x.qty, 0);
+    if(used.length && (used.some(x => x.itemId !== item.id || x.dateISO < dateISO) || qty < usedKg - 0.0005)){
+      showToast('এই চালানে বাছাই আছে। মাল, তারিখ বা কেজি বদলাতে হলে আগে বাছাই মুছুন', 'error'); return;
+    }
+  }
   let candidate;
   if(editingTxId){
     candidate = state.history.map(h => h.txId === editingTxId ? {...h, ...fields} : h);
@@ -1175,6 +1233,7 @@ $('txForm').addEventListener('submit', e => {
   } else {
     state.history.push({ txId:newTxId(), ...fields });
   }
+  if(currentTxType === 'sell') item.sellPrice = Math.round(amount / qty * 100) / 100;
   const wasEdit = !!editingTxId;
   editingTxId = null;
   recalculateStock();
@@ -1183,18 +1242,19 @@ $('txForm').addEventListener('submit', e => {
 });
 
 /* ================== Sorting (split) ================== */
-let splitSourceId = null;
+let splitSourceId = null, splitEntry = '';
 function addSplitRow(){
   const row = document.createElement('div');
   row.className = 'split-row';
   row.style.cssText = 'display:grid;grid-template-columns:2fr 1fr 1fr auto;gap:4px;margin-bottom:6px;';
   row.innerHTML = `<input class="form-control s-name" list="splitNames" placeholder="মাল">
     <input class="form-control s-qty" type="number" step="any" min="0" placeholder="কেজি">
-    <input class="form-control s-price" type="number" step="any" min="0" placeholder="দাম (ঐচ্ছিক)">
+    <input class="form-control s-price" type="number" step="any" min="0" placeholder="বিক্রি দর">
     <button type="button" style="border:none;background:none;color:var(--danger);">✖</button>`;
   row.querySelector('.s-name').addEventListener('change', e => {
     const item = activeItems().find(i => i.name.trim() === e.target.value.trim());
-    if(item) row.querySelector('.s-price').value = item.basePrice;
+    if(item) row.querySelector('.s-price').value = item.sellPrice || '';
+    showSplitLeft();
   });
   row.querySelector('button').addEventListener('click', () => { row.remove(); showSplitLeft(); });
   $('splitRows').appendChild(row);
@@ -1203,21 +1263,53 @@ function splitTotal(){
   const out = [...document.querySelectorAll('.s-qty')].reduce((a,i) => a + (parseFloat(i.value) || 0), 0);
   return round3(out + (parseFloat($('splitWaste').value) || 0));
 }
+const lotKg = () => {
+  const item = state.inventory.find(i => i.id === splitSourceId);
+  const entry = state.history.find(h => h.txId === splitEntry);
+  return entry ? entryLeft(entry, splitSourceId) : item ? item.stock : 0;
+};
+function showSplitCalc(){
+  const item = state.inventory.find(i => i.id === splitSourceId);
+  const rows = [...document.querySelectorAll('.split-row')].map(row => ({
+    name:row.querySelector('.s-name').value.trim(), qty:parseFloat(row.querySelector('.s-qty').value) || 0,
+    price:parseFloat(row.querySelector('.s-price').value) || 0 })).filter(x => x.name || x.qty);
+  const rest = item ? round3(lotKg() - splitTotal()) : -1;
+  const srcPrice = parseFloat($('splitSrcPrice').value) || 0;
+  if(!item || rest < 0 || !rows.length || rows.some(x => !x.price || !x.qty) || (rest > 0 && !srcPrice)){ $('splitCalc').innerHTML = ''; return; }
+  const all = [...rows, ...(rest > 0 ? [{ name:item.name, qty:rest, price:srcPrice }] : [])];
+  const pool = lotKg() * item.avgPrice, total = all.reduce((a,x) => a + x.qty * x.price, 0);
+  $('splitCalc').innerHTML = `<p>মোট কেনা দাম: <strong>${formatTaka(pool)}</strong></p>` + all.map(x => {
+    const sale = x.qty * x.price, cost = pool * sale / total;
+    return `<p style="margin-top:6px;"><strong>${esc(x.name)}</strong> ${formatNum(x.qty)} কেজি — কেনা ${formatTaka(cost)} (কেজি ${formatTaka(cost / x.qty)}), বিক্রি ${formatTaka(sale)}, ${sale >= cost ? 'লাভ' : 'ক্ষতি'} <strong>${formatTaka(Math.abs(sale - cost))}</strong></p>`;
+  }).join('') + `<p style="margin-top:8px;">সব বিক্রি হলে মোট ${total >= pool ? 'লাভ' : 'ক্ষতি'}: <strong>${formatTaka(Math.abs(total - pool))}</strong></p>`;
+}
 function showSplitLeft(){
+  showSplitCalc();
   const item = state.inventory.find(i => i.id === splitSourceId);
   if(!item) return;
   $('splitQtyLabel').textContent = `${item.name}: এখন স্টক ${formatNum(item.stock)} কেজি`;
   const left = round3(item.stock - splitTotal());
+  const entry = state.history.find(h => h.txId === splitEntry);
+  if(entry){
+    const rest = round3(entryLeft(entry, splitSourceId) - splitTotal());
+    $('splitLeft').textContent = rest >= 0 ? `এই চালানে থাকবে: ${formatNum(rest)} কেজি` : `এই চালানের চেয়ে ${formatNum(-rest)} কেজি বেশি!`;
+    return;
+  }
   $('splitLeft').textContent = left >= 0 ? `${item.name} থাকবে: ${formatNum(left)} কেজি` : `স্টকের চেয়ে ${formatNum(-left)} কেজি বেশি!`;
 }
-function openSplitDialog(id){
+function openSplitDialog(id, entryId){
   const item = state.inventory.find(i => i.id === id);
   if(!item || item.stock <= 0){ showToast('স্টক নেই!', 'error'); return; }
   splitSourceId = id;
+  splitEntry = entryId || '';
   $('splitForm').reset();
   $('splitSource').innerHTML = activeItems().filter(i => i.stock > 0).map(i => `<option value="${i.id}">${esc(i.name)}</option>`).join('');
   $('splitSource').value = String(id);
-  $('splitDate').value = state.activeDate;
+  const entry = state.history.find(h => h.txId === splitEntry);
+  $('splitDate').value = entry && entry.dateISO > state.activeDate ? entry.dateISO : state.activeDate;
+  $('splitSource').disabled = !!entry;
+  $('splitSrcPrice').value = item.sellPrice || '';
+  $('splitSrcLabel').textContent = `${item.name}-এর বিক্রি দর (প্রতি কেজি ৳)`;
   $('splitNames').innerHTML = activeItems().map(i => `<option value="${esc(i.name)}"></option>`).join('');
   $('splitRows').innerHTML = '';
   addSplitRow(); showSplitLeft();
@@ -1232,6 +1324,8 @@ $('homeSplitBtn').addEventListener('click', () => {
 $('splitSource').addEventListener('change', () => {
   splitSourceId = Number($('splitSource').value);
   const item = state.inventory.find(i => i.id === splitSourceId);
+  $('splitSrcPrice').value = item.sellPrice || '';
+  $('splitSrcLabel').textContent = `${item.name}-এর বিক্রি দর (প্রতি কেজি ৳)`;
   showSplitLeft();
 });
 $('splitForm').addEventListener('input', showSplitLeft);
@@ -1244,13 +1338,20 @@ $('splitForm').addEventListener('submit', e => {
     qty:parseFloat(row.querySelector('.s-qty').value),
     price:parseFloat(row.querySelector('.s-price').value)
   })).filter(x => x.name || x.qty);
+  rows.forEach(x => { if(!(x.price > 0)) x.price = (activeItems().find(i => i.name.trim() === x.name) || {}).sellPrice; });
+  const batch = source ? lotKg() : 0, srcPrice = parseFloat($('splitSrcPrice').value) || 0;
+  const priced = rows.every(x => x.price > 0) && (srcPrice > 0 || round3(batch - qty) <= 0);
+  rows.forEach(x => { x.sold = x.price > 0 ? x.price : 0; });
   rows.forEach(x => { if(!(x.price > 0)) x.price = (activeItems().find(i => i.name.trim() === x.name) || {}).basePrice || (source && source.avgPrice) || 1; });
-  if(!source || !(qty > 0) || !dateISO || !rows.length || rows.some(x => !x.name || !(x.qty > 0) || !(x.price > 0))){
-    showToast('যে মাল বের হলো তার নাম ও কেজি দিন', 'error'); return;
+  if(!source || !(qty > 0) || !dateISO || rows.some(x => !x.name || !(x.qty > 0) || !(x.price > 0))){
+    showToast('ময়লার কেজি, অথবা বের হওয়া মালের নাম ও কেজি দিন', 'error'); return;
   }
   if(qty > source.stock + 0.0005){ showToast('স্টকের চেয়ে বেশি হয়ে গেছে', 'error'); return; }
 
   if(rows.some(x => x.name === source.name.trim())){ showToast('আসল মালটা লিখতে হবে না, শুধু যা বের হলো সেটা লিখুন', 'error'); return; }
+  const entry = state.history.find(h => h.txId === splitEntry);
+  if(entry && dateISO < entry.dateISO){ showToast('তারিখ কেনার আগের হতে পারে না', 'error'); return; }
+  if(entry && qty > entryLeft(entry, source.id) + 0.0005){ showToast('এই চালানে যা আছে তার চেয়ে বেশি হয়ে গেছে', 'error'); return; }
   const before = state.inventory.length;
   let nextId = Math.max(0, ...state.inventory.map(i => i.id)) + 1;
   const outputs = rows.map(x => {
@@ -1259,15 +1360,17 @@ $('splitForm').addEventListener('submit', e => {
       item = { id:nextId++, name:x.name, stock:0, avgPrice:x.price, basePrice:x.price, img:DEFAULT_IMG };
       state.inventory.push(item);
     }
+    if(x.sold) item.sellPrice = x.sold;
     return { itemId:item.id, qty:x.qty, price:x.price };
   });
-  const rec = { txId:newTxId(), itemId:source.id, itemName:source.name, type:'split', qty, amount:0, due:0, outputs, note:'',
+  const rec = { txId:newTxId(), itemId:source.id, itemName:source.name, type:'split', qty, amount:0, due:0, outputs, srcTx:splitEntry, batch, srcPrice:priced ? srcPrice : -1, waste:parseFloat($('splitWaste').value) || 0, note:'',
     date:isoToBn(dateISO), dateISO, monthYear:isoToMonthYearBn(dateISO) };
   if(breaksStock([...state.history, rec])){
     state.inventory.length = before;
     showToast('ওই তারিখে এত মাল স্টকে নেই', 'error'); return;
   }
   state.history.push(rec);
+  if(srcPrice > 0) source.sellPrice = srcPrice;
   recalculateStock();
   $('splitDialog').close();
   showToast('বাছাই সম্পন্ন হয়েছে');
@@ -1473,7 +1576,7 @@ function renderProfitAnalytics(){
   }
 
   let totalSales = 0, totalCOGS = 0;
-  const totalLoss = matchTx.filter(h => h.type === 'adjustment').reduce((s,h) => s + (h.cost || 0), 0);
+  const totalLoss = matchTx.filter(h => h.type === 'adjustment' || h.type === 'split').reduce((s,h) => s + (h.cost || 0), 0);
   const totalShopExp = matchShop.reduce((s,e) => s + e.amount, 0);
   const totalFamExp = matchFam.reduce((s,e) => s + e.amount, 0);
 
@@ -1496,7 +1599,7 @@ function renderProfitAnalytics(){
       <div class="ms-row"><span>১. মোট বিক্রয়</span><span class="amount-green">${formatTaka(totalSales)}</span></div>
       <div class="ms-row"><span>২. বিক্রিত পণ্যের ক্রয়মূল্য</span><span class="amount-red">${formatTaka(totalCOGS)}</span></div>
       <div class="ms-row"><span>৩. মোট দোকানের খরচ</span><span class="amount-red">${formatTaka(totalShopExp)}</span></div>
-      <div class="ms-row"><span>স্টক আউটে ক্ষতি</span><span class="amount-red">${formatTaka(totalLoss)}</span></div>
+      <div class="ms-row"><span>স্টক আউট / ঘাটতিতে ক্ষতি</span><span class="amount-red">${formatTaka(totalLoss)}</span></div>
       <div class="ms-row"><span>৪. প্রকৃত ব্যবসায়িক ${netProfit >= 0 ? 'লাভ' : 'ক্ষতি'}</span><span class="${netProfit >= 0 ? 'ms-profit' : 'ms-loss'}">${formatTaka(Math.abs(netProfit))}</span></div>
       <div class="ms-row"><span>৫. পারিবারিক খরচ (ব্যবসার বাইরে)</span><span class="amount-red">${formatTaka(totalFamExp)}</span></div>
     </div>`;
@@ -1528,6 +1631,11 @@ $('confirmDeleteBtn').addEventListener('click', () => {
   const { type, id } = deleteTarget;
 
   if(type === 'transaction'){
+    if(state.history.some(x => x.type === 'split' && x.srcTx === String(id))){
+      $('deleteDialog').close();
+      showToast('আগে এর নিচের ময়লা / বাছাই এন্ট্রিগুলো মুছুন', 'error');
+      return;
+    }
     const candidate = state.history.filter(h => h.txId !== id);
     if(breaksStock(candidate)){
       $('deleteDialog').close();
