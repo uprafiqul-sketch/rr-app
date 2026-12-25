@@ -304,6 +304,7 @@ dialog::backdrop{background:rgba(0,0,0,.5);}
       <button class="btn-add" id="openBuyModalBtn" type="button"><span class="emoji-icon">🛒</span> মাল কেনা</button>
       <button class="btn-add btn-sell" id="openSellModalBtn" type="button"><span class="emoji-icon">💰</span> মাল বিক্রি</button>
     </div>
+    <button class="btn-add btn-folder" id="homeSplitBtn" type="button"><span class="emoji-icon">🔀</span> মাল বাছাই (এক মাল থেকে অন্য মাল)</button>
     <button class="btn-add btn-folder" id="openFolderModalBtn" type="button"><span class="emoji-icon">📁</span> নতুন ফোল্ডার তৈরি</button>
 
     <div class="section-header"><h2>মালামালের ফোল্ডার (স্টক)</h2></div>
@@ -485,7 +486,10 @@ dialog::backdrop{background:rgba(0,0,0,.5);}
       <div class="form-group"><label>তারিখ</label><input type="date" class="form-control" id="txDate" required></div>
       <div class="form-group"><label>মালামাল</label><select class="form-control" id="txItem" required></select></div>
       <div class="form-group"><label>পরিমাণ (কেজি)</label><input type="number" step="any" min="0.001" class="form-control" id="txQty" required placeholder="যেমন: 5.55"></div>
-      <div class="form-group"><label>মোট টাকা (৳)</label><input type="number" step="any" min="0.01" class="form-control" id="txAmount" required placeholder="যেমন: 3000"></div>
+      <div class="form-group"><label>বাদ (কেজি, ঐচ্ছিক)</label><input type="number" step="any" min="0" class="form-control" id="txLess" placeholder="যেমন: 0.5"></div>
+      <div class="form-group"><label>কেজি প্রতি দর (৳)</label><input type="number" step="any" min="0" class="form-control" id="txRate" placeholder="আজ এই জনের দর"></div>
+      <div class="form-group"><label>মোট টাকা (৳) — যত টাকা আসলে লেনদেন হলো</label><input type="number" step="any" min="0.01" class="form-control" id="txAmount" required placeholder="যেমন: 600">
+      <p id="txRealRate" style="font-size:12px;color:var(--text-light);margin-top:4px;"></p></div>
       <div class="form-group"><label>এর মধ্যে বাকি (৳, ঐচ্ছিক)</label><input type="number" step="any" min="0" class="form-control" id="txDue" placeholder="নগদ হলে খালি রাখুন"></div>
       <div class="form-group"><label>নোট (ঐচ্ছিক)</label><input type="text" class="form-control" id="txNote" placeholder="যেমন: হাসান ট্রেডার্স"></div>
     </div>
@@ -503,13 +507,15 @@ dialog::backdrop{background:rgba(0,0,0,.5);}
   </div>
   <form id="splitForm" method="dialog">
     <div class="dialog-body">
+      <div class="form-group"><label>কোন মাল বাছাই করলেন?</label><select class="form-control" id="splitSource"></select></div>
       <div class="form-group"><label>তারিখ</label><input type="date" class="form-control" id="splitDate" required></div>
-      <div class="form-group"><label id="splitQtyLabel">কত কেজি বাছাই করলেন?</label><input type="number" step="any" min="0.001" class="form-control" id="splitQty" required></div>
-      <p style="font-size:12px;color:var(--text-light);margin-bottom:8px;">কী কী বের হলো লিখুন। দাম = ওই মালের প্রতি কেজির আনুমানিক দাম। মূল মাল যেটুকু থেকে গেল সেটাও একটা লাইনে লিখুন।</p>
+      <p id="splitQtyLabel" style="font-weight:600;margin-bottom:8px;"></p>
+      <p style="font-size:12px;color:var(--text-light);margin-bottom:8px;">শুধু যা বের হলো সেটা লিখুন (১০০ গ্রাম = 0.1)। বাকিটা আগের ফোল্ডারেই থাকবে। দাম না দিলেও চলবে।</p>
       <datalist id="splitNames"></datalist>
       <div id="splitRows"></div>
       <button type="button" class="btn-primary" id="addSplitRowBtn" style="width:100%;margin-bottom:10px;">➕ আরেকটা মাল</button>
-      <p style="font-size:13px;" id="splitLeft"></p>
+      <div class="form-group"><label>ময়লা / ঘাটতি (কেজি, ঐচ্ছিক)</label><input type="number" step="any" min="0" class="form-control" id="splitWaste"></div>
+      <p style="font-size:14px;font-weight:600;" id="splitLeft"></p>
     </div>
     <div class="dialog-footer">
       <button type="button" class="btn-secondary" id="cancelSplitBtn">বাতিল</button>
@@ -673,6 +679,8 @@ function isoToMonthYearBn(isoDate){
 
 let toastTimer;
 function showToast(msg, type='success'){
+  // a toast is hidden behind an open dialog, so use alert for errors there
+  if(type === 'error' && document.querySelector('dialog[open]')){ alert(msg); return; }
   const el = $('toast');
   el.textContent = msg; el.className = 'show ' + type;
   clearTimeout(toastTimer); toastTimer = setTimeout(() => el.className = '', 3000);
@@ -1088,6 +1096,7 @@ function openTxDialog(type){
   amountTyped = false;
   $('txDate').value = state.activeDate;
   if(activeFolderId !== null && isTabActive('folderDetailTab')) $('txItem').value = String(activeFolderId);
+  fillRate();
   $('txDialog').showModal();
 }
 window.openTxDialogForEdit = function(txId){
@@ -1103,21 +1112,33 @@ window.openTxDialogForEdit = function(txId){
   $('txNote').value = tx.note || '';
   $('txDue').value = tx.due || '';
   amountTyped = true;
+  $('txRate').value = $('txLess').value = '';
+  showRealRate();
   $('txDialog').showModal();
 };
 $('openBuyModalBtn').addEventListener('click', () => openTxDialog('buy'));
 $('openSellModalBtn').addEventListener('click', () => openTxDialog('sell'));
 
 let amountTyped = false;
+function showRealRate(){
+  const qty = parseFloat($('txQty').value), amt = parseFloat($('txAmount').value);
+  $('txRealRate').textContent = qty > 0 && amt > 0 ? `পুরো ${formatNum(qty)} কেজি স্টকে ধরা হবে। আসল দর পড়লো প্রতি কেজি ৳ ${formatNum(amt / qty, 2)}` : '';
+}
 function suggestAmount(){
-  if(currentTxType !== 'buy' || editingTxId || amountTyped) return;
+  const qty = parseFloat($('txQty').value), rate = parseFloat($('txRate').value);
+  const less = parseFloat($('txLess').value) || 0;
+  if(!amountTyped && rate > 0) $('txAmount').value = qty > less ? Math.round((qty - less) * rate) : '';
+  showRealRate();
+}
+function fillRate(){
   const item = state.inventory.find(i => i.id === Number($('txItem').value));
-  const qty = parseFloat($('txQty').value);
-  $('txAmount').value = item && item.basePrice > 0 && qty > 0 ? Math.round(qty * item.basePrice * 100) / 100 : '';
+  if(currentTxType === 'buy' && !editingTxId) $('txRate').value = item && item.basePrice > 0 ? item.basePrice : '';
+  suggestAmount();
 }
 $('txQty').addEventListener('input', suggestAmount);
-$('txItem').addEventListener('change', suggestAmount);
-$('txAmount').addEventListener('input', () => amountTyped = $('txAmount').value !== '');
+['txRate','txLess'].forEach(id => $(id).addEventListener('input', () => { amountTyped = false; suggestAmount(); }));
+$('txItem').addEventListener('change', fillRate);
+$('txAmount').addEventListener('input', () => { amountTyped = $('txAmount').value !== ''; showRealRate(); });
 
 function newTxId(){
   const used = new Set(state.history.map(h => Number(h.txId)));
@@ -1169,7 +1190,7 @@ function addSplitRow(){
   row.style.cssText = 'display:grid;grid-template-columns:2fr 1fr 1fr auto;gap:4px;margin-bottom:6px;';
   row.innerHTML = `<input class="form-control s-name" list="splitNames" placeholder="মাল">
     <input class="form-control s-qty" type="number" step="any" min="0" placeholder="কেজি">
-    <input class="form-control s-price" type="number" step="any" min="0" placeholder="দাম">
+    <input class="form-control s-price" type="number" step="any" min="0" placeholder="দাম (ঐচ্ছিক)">
     <button type="button" style="border:none;background:none;color:var(--danger);">✖</button>`;
   row.querySelector('.s-name').addEventListener('change', e => {
     const item = activeItems().find(i => i.name.trim() === e.target.value.trim());
@@ -1178,39 +1199,58 @@ function addSplitRow(){
   row.querySelector('button').addEventListener('click', () => { row.remove(); showSplitLeft(); });
   $('splitRows').appendChild(row);
 }
-function showSplitLeft(){
+function splitTotal(){
   const out = [...document.querySelectorAll('.s-qty')].reduce((a,i) => a + (parseFloat(i.value) || 0), 0);
-  const left = round3((parseFloat($('splitQty').value) || 0) - out);
-  $('splitLeft').textContent = left >= 0 ? `ময়লা / ঘাটতি: ${formatNum(left)} কেজি` : `${formatNum(-left)} কেজি বেশি হয়ে গেছে!`;
+  return round3(out + (parseFloat($('splitWaste').value) || 0));
+}
+function showSplitLeft(){
+  const item = state.inventory.find(i => i.id === splitSourceId);
+  if(!item) return;
+  $('splitQtyLabel').textContent = `${item.name}: এখন স্টক ${formatNum(item.stock)} কেজি`;
+  const left = round3(item.stock - splitTotal());
+  $('splitLeft').textContent = left >= 0 ? `${item.name} থাকবে: ${formatNum(left)} কেজি` : `স্টকের চেয়ে ${formatNum(-left)} কেজি বেশি!`;
 }
 function openSplitDialog(id){
   const item = state.inventory.find(i => i.id === id);
   if(!item || item.stock <= 0){ showToast('স্টক নেই!', 'error'); return; }
   splitSourceId = id;
   $('splitForm').reset();
+  $('splitSource').innerHTML = activeItems().filter(i => i.stock > 0).map(i => `<option value="${i.id}">${esc(i.name)}</option>`).join('');
+  $('splitSource').value = String(id);
   $('splitDate').value = state.activeDate;
-  $('splitQtyLabel').textContent = `${item.name}: কত কেজি বাছাই করলেন? (স্টক ${formatNum(item.stock)})`;
   $('splitNames').innerHTML = activeItems().map(i => `<option value="${esc(i.name)}"></option>`).join('');
   $('splitRows').innerHTML = '';
-  addSplitRow(); addSplitRow(); showSplitLeft();
+  addSplitRow(); showSplitLeft();
   $('splitDialog').showModal();
 }
 $('addSplitRowBtn').addEventListener('click', addSplitRow);
+$('homeSplitBtn').addEventListener('click', () => {
+  const item = activeItems().find(i => i.stock > 0);
+  if(!item){ showToast('আগে "মাল কেনা" দিয়ে স্টক তুলুন', 'error'); return; }
+  openSplitDialog(item.id);
+});
+$('splitSource').addEventListener('change', () => {
+  splitSourceId = Number($('splitSource').value);
+  const item = state.inventory.find(i => i.id === splitSourceId);
+  showSplitLeft();
+});
 $('splitForm').addEventListener('input', showSplitLeft);
 $('splitForm').addEventListener('submit', e => {
   e.preventDefault();
   const source = state.inventory.find(i => i.id === splitSourceId);
-  const qty = parseFloat($('splitQty').value), dateISO = $('splitDate').value;
+  const qty = splitTotal(), dateISO = $('splitDate').value;
   const rows = [...document.querySelectorAll('.split-row')].map(row => ({
     name:row.querySelector('.s-name').value.trim(),
     qty:parseFloat(row.querySelector('.s-qty').value),
     price:parseFloat(row.querySelector('.s-price').value)
   })).filter(x => x.name || x.qty);
+  rows.forEach(x => { if(!(x.price > 0)) x.price = (activeItems().find(i => i.name.trim() === x.name) || {}).basePrice || (source && source.avgPrice) || 1; });
   if(!source || !(qty > 0) || !dateISO || !rows.length || rows.some(x => !x.name || !(x.qty > 0) || !(x.price > 0))){
-    showToast('প্রতিটি মালের নাম, কেজি ও দাম দিন', 'error'); return;
+    showToast('যে মাল বের হলো তার নাম ও কেজি দিন', 'error'); return;
   }
-  if(rows.reduce((a,x) => a + x.qty, 0) > qty + 0.0005){ showToast('বের হওয়া মালের ওজন বেশি', 'error'); return; }
+  if(qty > source.stock + 0.0005){ showToast('স্টকের চেয়ে বেশি হয়ে গেছে', 'error'); return; }
 
+  if(rows.some(x => x.name === source.name.trim())){ showToast('আসল মালটা লিখতে হবে না, শুধু যা বের হলো সেটা লিখুন', 'error'); return; }
   const before = state.inventory.length;
   let nextId = Math.max(0, ...state.inventory.map(i => i.id)) + 1;
   const outputs = rows.map(x => {
